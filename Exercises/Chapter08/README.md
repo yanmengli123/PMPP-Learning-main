@@ -1,0 +1,271 @@
+# 第八章：模板
+
+《Programming Massively Parallel Processors》第四版 - 学习笔记与练习
+
+## 📚 学习内容
+
+本章系统梳理模板（Stencil）计算及其 CUDA 优化技术：
+
+- 3D 七点模板运算
+- 共享内存 Tiling
+- 线程粗化（Thread Coarsening）
+- 寄存器优化（Register Tiling）
+- 滑动窗口技术
+
+**相关博客笔记**：[第八章：模板](https://smarter.xin/posts/93c68d7a/)
+
+---
+
+## 应用示例：热传导仿真
+
+模板计算在物理仿真中有广泛应用。下面是使用本章 kernel 实现的3D热传导仿真：
+
+![热传导方程3D仿真](heat_equation_3d.gif)
+
+*使用 `stencil_3d_parallel_register_tiling` kernel 计算热量随时间的扩散。*
+
+---
+
+## 💻 代码实现
+
+### Exercise01 - 3D模板实现
+
+实现5种3D七点模板 kernel，对应书中图8.6、8.8、8.10、8.12。
+
+**代码位置**：`Exercise01/`
+
+**实现列表**：
+
+| 实现 | 书中对应 | 特点 |
+| ---- | -------- | ---- |
+| `stencil_3d_sequential` | - | CPU参考实现 |
+| `stencil_3d_parallel_basic` | 图8.6 | 基础并行，无共享内存 |
+| `stencil_3d_parallel_shared_memory` | 图8.8 | 3D共享内存 Tile |
+| `stencil_3d_parallel_thread_coarsening` | 图8.10 | Z方向粗化+滑动窗口 |
+| `stencil_3d_parallel_register_tiling` | 图8.12 | 寄存器存Z方向数据 |
+
+**核心代码**：
+
+```cuda
+// 寄存器优化核心思想（图8.12）
+float inPrev, inCurr, inNext;  // Z方向存寄存器
+__shared__ float inCurr_s[IN_TILE_DIM][IN_TILE_DIM];  // XY平面存共享内存
+
+for (int i = iStart; i < iStart + OUT_TILE_DIM; ++i) {
+    inNext = in[(i+1) * N * N + j * N + k];
+    __syncthreads();
+    
+    out[i*N*N + j*N + k] = c0 * inCurr +
+                           c1 * inCurr_s[ty][tx-1] + c2 * inCurr_s[ty][tx+1] +
+                           c3 * inCurr_s[ty-1][tx] + c4 * inCurr_s[ty+1][tx] +
+                           c5 * inPrev + c6 * inNext;
+    
+    // 滑动窗口
+    inPrev = inCurr;
+    inCurr = inNext;
+    inCurr_s[ty][tx] = inNext;
+}
+```
+
+#### 运行 Exercise01
+
+```bash
+cd Exercise01
+make
+make run
+```
+
+#### 预期输出
+
+```
+================================================================
+  第八章：模板
+  3D Stencil Operations - 5 Implementations
+================================================================
+
+配置:
+  网格大小: 64 × 64 × 64
+  OUT_TILE_DIM_SMALL: 8, IN_TILE_DIM_SMALL: 10
+  OUT_TILE_DIM_BIG: 30, IN_TILE_DIM_BIG: 32
+
+=== 正确性验证 ===
+
+1. CPU 顺序实现... 完成
+2. 基础并行 (图8.6)... ✅ 结果正确！
+3. 共享内存 (图8.8)... ✅ 结果正确！
+4. 线程粗化 (图8.10)... ✅ 结果正确！
+5. 寄存器优化 (图8.12)... ✅ 结果正确！
+```
+
+---
+
+## 📖 练习题解答
+
+### 练习 1
+
+**题目：** 考虑在 `120 × 120 × 120` 网格（含边界）上进行3D模板计算。
+
+#### a. 每次模板扫描计算多少个输出网格点？
+
+**解答：** 边界点不参与计算，所以：
+
+```
+(120 - 2) × (120 - 2) × (120 - 2) = 118 × 118 × 118 = 1,643,032 个点
+```
+
+---
+
+#### b. 对于图8.6的基础 kernel，假设块大小为 `8 × 8 × 8`，需要多少个线程块？
+
+**解答：**
+
+图8.6的 kernel 为每个输入点启动一个线程：
+
+```cuda
+dim3 dimBlock(OUT_TILE_DIM, OUT_TILE_DIM, OUT_TILE_DIM);  // 8×8×8
+dim3 dimGrid(cdiv(N, dimBlock.x), cdiv(N, dimBlock.y), cdiv(N, dimBlock.z));
+```
+
+```
+每个维度的块数 = ceil(120 / 8) = 15
+总块数 = 15 × 15 × 15 = 3,375 个线程块
+```
+
+---
+
+#### c. 对于图8.8的共享内存 kernel，假设块大小为 `8 × 8 × 8`，需要多少个线程块？
+
+**解答：**
+
+图8.8使用共享内存 Tiling：
+
+- `IN_TILE_DIM = 8`（线程块大小）
+- `OUT_TILE_DIM = IN_TILE_DIM - 2 = 6`（输出 Tile 大小）
+
+```cuda
+dim3 dimBlock(IN_TILE_DIM, IN_TILE_DIM, IN_TILE_DIM);  // 8×8×8
+dim3 dimGrid(cdiv(N, OUT_TILE_DIM), cdiv(N, OUT_TILE_DIM), cdiv(N, OUT_TILE_DIM));
+```
+
+```
+每个维度的块数 = ceil(120 / 6) = 20
+总块数 = 20 × 20 × 20 = 8,000 个线程块
+```
+
+---
+
+#### d. 对于图8.10的线程粗化 kernel，假设块大小为 `32 × 32`，需要多少个线程块？
+
+**解答：**
+
+图8.10使用 Z 方向粗化：
+
+- `IN_TILE_DIM = 32`（线程块 XY 方向大小）
+- `OUT_TILE_DIM = IN_TILE_DIM - 2 = 30`
+- Z 方向：每个块处理 `OUT_TILE_DIM = 30` 层
+
+```cuda
+dim3 dimBlock(IN_TILE_DIM, IN_TILE_DIM, 1);  // 32×32×1
+dim3 dimGrid(cdiv(N, OUT_TILE_DIM), cdiv(N, OUT_TILE_DIM), cdiv(N, OUT_TILE_DIM));
+```
+
+```
+每个维度的块数 = ceil(120 / 30) = 4
+总块数 = 4 × 4 × 4 = 64 个线程块
+```
+
+---
+
+### 练习 2
+
+**题目：** 考虑使用 `32 × 32` 线程块和粗化因子 16（每个块处理Z方向16个连续输出层）的七点模板实现。
+
+#### a. 线程块生命周期内加载的输入 Tile 大小（元素数）？
+
+**解答：**
+
+- 每层输入 Tile: `IN_TILE_DIM × IN_TILE_DIM = 32 × 32 = 1,024` 元素
+- 处理 16 层输出需要 18 层输入（前后各 1 层 halo）
+- 总计: `1,024 × 18 = 18,432` 元素
+
+---
+
+#### b. 线程块生命周期内处理的输出 Tile 大小（元素数）？
+
+**解答：**
+
+- 每层输出 Tile: `OUT_TILE_DIM × OUT_TILE_DIM = 30 × 30 = 900` 元素
+- 处理 16 层
+- 总计: `900 × 16 = 14,400` 元素
+
+---
+
+#### c. 浮点运算与全局内存访问比（OP/B）？
+
+**解答：**
+
+- 内存读取: `18,432 × 4 = 73,728` 字节
+- 每个输出: 7 次乘法 + 6 次加法 = 13 次浮点运算
+- 总浮点运算: `14,400 × 13 = 187,200` 次
+- 比值: `187,200 / 73,728 = 2.54 OP/B`
+
+*注：仅计算读取，未计入写回。*
+
+---
+
+#### d. 不使用寄存器 Tiling 时，每个块需要多少共享内存（字节）？
+
+**解答：**
+
+需要存储 3 层（prev/curr/next）：
+
+```
+3 × IN_TILE_DIM × IN_TILE_DIM × 4 = 3 × 32 × 32 × 4 = 12,288 字节
+```
+
+---
+
+#### e. 使用寄存器 Tiling 时，每个块需要多少共享内存（字节）？
+
+**解答：**
+
+只需存储 1 层（当前层的 XY 平面）：
+
+```
+IN_TILE_DIM × IN_TILE_DIM × 4 = 32 × 32 × 4 = 4,096 字节
+```
+
+*注：Z 方向数据存储在寄存器中，增加了寄存器压力。*
+
+---
+
+## 🔧 开发环境
+
+- **CUDA Toolkit**: 11.0 或更高版本
+- **编译器**: GCC 7.5+ / Visual Studio 2019+ + NVCC
+- **GPU**: 支持 CUDA 的 NVIDIA 显卡（计算能力 3.5+）
+
+## 💡 学习建议
+
+1. **理解七点模板**：中心 + 6 个邻居
+2. **共享内存限制**：3D tile 内存需求大
+3. **线程粗化**：Z方向展开减少边界浪费
+4. **寄存器优化**：滑动窗口存寄存器更快
+5. **对比性能**：不同实现适合不同问题规模
+
+## 🚀 下一步
+
+完成本章学习后，继续学习：
+
+- 第九章：并行直方图
+- 第十章：归约
+- 第十一章：前缀和
+
+---
+
+## 📚 参考资料
+
+- PMPP 第四版 Chapter 8
+- [第八章：模板](https://smarter.xin/posts/93c68d7a/)
+
+**学习愉快！** 🎓
